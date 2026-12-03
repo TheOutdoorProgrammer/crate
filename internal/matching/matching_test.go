@@ -33,6 +33,8 @@ func TestTitlesMatchRelaxed(t *testing.T) {
 		{"Rocks & Trees", "Rocks and Trees", true},
 		{"Song (feat. Guest Artist)", "Song", true},
 		{"OK Computer [Deluxe Edition]", "OK Computer", true},
+		{"きらり - Studio Mix", "きらり", true},
+		{"燃えよ - Acoustic", "燃えよ", true},
 		{"Track - Part 1", "Track - Part 2", false},
 		{"One", "Everyone", false},
 		{"Bohemian Rhapsody", "Lose Yourself", false},

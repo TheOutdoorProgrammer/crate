@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -640,5 +641,139 @@ func TestAccountPoolManagement(t *testing.T) {
 		t.Fatalf("expected 5 accounts after delete, got %d", client.AccountsCount())
 	}
 }
+
+func TestFindBestTrackMatch_CrossLanguagePositionAndDurationFallback(t *testing.T) {
+	var httpSearches int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/get-music" {
+			http.NotFound(w, r)
+			return
+		}
+		httpSearches++
+		q := r.URL.Query().Get("q")
+		if strings.Contains(strings.ToLower(q), "love all serve all") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"tracks": map[string]any{
+						"items": []map[string]any{
+							{
+								"id": 1001, "title": "きらり", "duration": 227, "track_number": 1, "media_number": 1,
+								"maximum_bit_depth": 24, "maximum_sampling_rate": 48, "streamable": true,
+								"performer": map[string]any{"name": "Fujii Kaze"},
+								"album":     map[string]any{"title": "LOVE ALL SERVE ALL", "artist": map[string]any{"name": "Fujii Kaze"}},
+							},
+							{
+								"id": 1002, "title": "まつり", "duration": 225, "track_number": 2, "media_number": 1,
+								"maximum_bit_depth": 24, "maximum_sampling_rate": 48, "streamable": true,
+								"performer": map[string]any{"name": "Fujii Kaze"},
+								"album":     map[string]any{"title": "LOVE ALL SERVE ALL", "artist": map[string]any{"name": "Fujii Kaze"}},
+							},
+							{
+								"id": 1003, "title": "へでもねーよ", "version": "LASA edit", "duration": 188, "track_number": 3, "media_number": 1,
+								"maximum_bit_depth": 24, "maximum_sampling_rate": 48, "streamable": true,
+								"performer": map[string]any{"name": "Fujii Kaze"},
+								"album":     map[string]any{"title": "LOVE ALL SERVE ALL", "artist": map[string]any{"name": "Fujii Kaze"}},
+							},
+							{
+								"id": 1005, "title": "燃えよ", "duration": 277, "track_number": 5, "media_number": 1,
+								"maximum_bit_depth": 24, "maximum_sampling_rate": 48, "streamable": true,
+								"performer": map[string]any{"name": "Fujii Kaze"},
+								"album":     map[string]any{"title": "LOVE ALL SERVE ALL", "artist": map[string]any{"name": "Fujii Kaze"}},
+							},
+							{
+								"id": 1006, "title": "Garden", "duration": 229, "track_number": 6, "media_number": 1,
+								"maximum_bit_depth": 24, "maximum_sampling_rate": 48, "streamable": true,
+								"performer": map[string]any{"name": "Fujii Kaze"},
+								"album":     map[string]any{"title": "LOVE ALL SERVE ALL", "artist": map[string]any{"name": "Fujii Kaze"}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"tracks": map[string]any{"items": []any{}}}})
+	}))
+	defer ts.Close()
+
+	client := NewClient(nil, "")
+	client.SetHTTPClient(ts.Client())
+	client.SetSearchLimiter(rate.NewLimiter(rate.Inf, 1))
+	t.Setenv("CRATE_ARCOD_URL", ts.URL)
+
+	// 1. Japanese title "きらり" matched from Spotify romanized "Kirari" via album position + duration
+	t1, err := client.FindBestTrackMatch(context.Background(), MatchQuery{
+		Artist: "Fujii Kaze", Title: "Kirari", Album: "LOVE ALL SERVE ALL", DurationMs: 227000, TrackNumber: 1, DiscNumber: 1,
+	})
+	if err != nil || t1 == nil || t1.ID != 1001 {
+		t.Fatalf("expected Japanese track 1001 for 'Kirari', got %+v err=%v", t1, err)
+	}
+
+	// 2. Subsequent tracks hit albumCache with 0 extra HTTP requests
+	t3, err := client.FindBestTrackMatch(context.Background(), MatchQuery{
+		Artist: "Fujii Kaze", Title: "Hedemo Ne-Yo - LASA edit", Album: "LOVE ALL SERVE ALL", DurationMs: 188000, TrackNumber: 3, DiscNumber: 1,
+	})
+	if err != nil || t3 == nil || t3.ID != 1003 {
+		t.Fatalf("expected track 1003 for 'Hedemo Ne-Yo - LASA edit', got %+v err=%v", t3, err)
+	}
+	t5, err := client.FindBestTrackMatch(context.Background(), MatchQuery{
+		Artist: "Fujii Kaze", Title: "MO-EH-YO (Ignite)", Album: "LOVE ALL SERVE ALL", DurationMs: 277000, TrackNumber: 5, DiscNumber: 1,
+	})
+	if err != nil || t5 == nil || t5.ID != 1005 {
+		t.Fatalf("expected track 1005 for 'MO-EH-YO (Ignite)', got %+v err=%v", t5, err)
+	}
+	t6, err := client.FindBestTrackMatch(context.Background(), MatchQuery{
+		Artist: "Fujii Kaze", Title: "Garden", Album: "LOVE ALL SERVE ALL", DurationMs: 229000, TrackNumber: 6, DiscNumber: 1,
+	})
+	if err != nil || t6 == nil || t6.ID != 1006 {
+		t.Fatalf("expected English track 1006 for 'Garden', got %+v err=%v", t6, err)
+	}
+	if httpSearches != 1 {
+		t.Errorf("expected 1 total HTTP search across 4 tracks due to album cache, got %d", httpSearches)
+	}
+}
+
+func TestPickBestMatch_AnyLanguageAndSafetyGuards(t *testing.T) {
+	results := []TrackItem{
+		{ID: 1, Title: "봄날", Duration: 274, TrackNumber: 15, MaximumBitDepth: 24, MaximumSamplingRate: 96, Streamable: true, Artist: "BTS", Album: "You Never Walk Alone"},
+		{ID: 2, Title: "Перемен", Duration: 295, TrackNumber: 1, DiscNumber: 1, MaximumBitDepth: 16, MaximumSamplingRate: 44.1, Streamable: true, Artist: "Kino", Album: "Posledniy Geroy"},
+		{ID: 3, Title: "தளபதி", Duration: 260, TrackNumber: 4, MaximumBitDepth: 24, MaximumSamplingRate: 48, Streamable: true, Artist: "Ilaiyaraaja", Album: "Thalapathi"},
+		{ID: 4, Title: "أنت عمري", Duration: 310, TrackNumber: 2, MaximumBitDepth: 16, MaximumSamplingRate: 44.1, Streamable: true, Artist: "Umm Kulthum", Album: "Enta Omri"},
+		{ID: 5, Title: "Garota de Ipanema", Duration: 325, TrackNumber: 1, MaximumBitDepth: 24, MaximumSamplingRate: 192, Streamable: true, Artist: "Stan Getz", Album: "Getz/Gilberto"},
+		{ID: 6, Title: "Garota de Ipanema (Instrumental)", Duration: 325, TrackNumber: 2, MaximumBitDepth: 24, MaximumSamplingRate: 192, Streamable: true, Artist: "Stan Getz", Album: "Getz/Gilberto"},
+		{ID: 7, Title: "Disc 2 Track 1", Duration: 295, TrackNumber: 1, DiscNumber: 2, MaximumBitDepth: 24, MaximumSamplingRate: 96, Streamable: true, Artist: "Kino", Album: "Posledniy Geroy"},
+	}
+
+	// Korean (Hangul) vs English
+	if got := pickBestMatch(results, MatchQuery{Artist: "BTS", Title: "Spring Day", Album: "You Never Walk Alone", DurationMs: 275000, TrackNumber: 15}); got == nil || got.ID != 1 {
+		t.Errorf("expected Korean track 1, got %+v", got)
+	}
+	// Cyrillic vs English + DiscNumber check (must pick Disc 1 ID=2, not 24-bit Disc 2 ID=7)
+	if got := pickBestMatch(results, MatchQuery{Artist: "Kino", Title: "Changes", Album: "Posledniy Geroy", DurationMs: 295000, TrackNumber: 1, DiscNumber: 1}); got == nil || got.ID != 2 {
+		t.Errorf("expected Cyrillic Disc 1 track 2, got %+v", got)
+	}
+	// Tamil vs English transliteration
+	if got := pickBestMatch(results, MatchQuery{Artist: "Ilaiyaraaja", Title: "Thalapathi Theme", Album: "Thalapathi", DurationMs: 261000, TrackNumber: 4}); got == nil || got.ID != 3 {
+		t.Errorf("expected Tamil track 3, got %+v", got)
+	}
+	// Arabic vs Latin transliteration
+	if got := pickBestMatch(results, MatchQuery{Artist: "Umm Kulthum", Title: "Enta Omri", Album: "Enta Omri", DurationMs: 310000, TrackNumber: 2}); got == nil || got.ID != 4 {
+		t.Errorf("expected Arabic track 4, got %+v", got)
+	}
+	// Translated Latin-script title (English vs Portuguese)
+	if got := pickBestMatch(results, MatchQuery{Artist: "Stan Getz", Title: "The Girl from Ipanema", Album: "Getz/Gilberto", DurationMs: 324000, TrackNumber: 1}); got == nil || got.ID != 5 {
+		t.Errorf("expected translated Portuguese track 5, got %+v", got)
+	}
+	// Guard: reject unrequested Instrumental variant even when TrackNumber + Duration match
+	if got := pickBestMatch(results, MatchQuery{Artist: "Stan Getz", Title: "Track 2", Album: "Getz/Gilberto", DurationMs: 325000, TrackNumber: 2}); got != nil {
+		t.Errorf("expected nil for unrequested Instrumental variant, got %+v", got)
+	}
+	// Guard: reject duration mismatch > 5s
+	if got := pickBestMatch(results, MatchQuery{Artist: "BTS", Title: "Spring Day", Album: "You Never Walk Alone", DurationMs: 290000, TrackNumber: 15}); got != nil {
+		t.Errorf("expected nil when duration differs > 5s, got %+v", got)
+	}
+}
+
 
 

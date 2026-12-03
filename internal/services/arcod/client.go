@@ -53,6 +53,7 @@ type TrackItem struct {
 	Version             string  `json:"version"`
 	Duration            int     `json:"duration"`
 	TrackNumber         int     `json:"track_number"`
+	DiscNumber          int     `json:"disc_number,omitempty"`
 	MaximumBitDepth     int     `json:"maximum_bit_depth"`
 	MaximumSamplingRate float64 `json:"maximum_sampling_rate"`
 	Hires               bool    `json:"hires"`
@@ -64,10 +65,12 @@ type TrackItem struct {
 
 // MatchQuery describes the target track metadata for relaxed Arcod matching.
 type MatchQuery struct {
-	Artist     string
-	Title      string
-	Album      string
-	DurationMs int
+	Artist      string
+	Title       string
+	Album       string
+	DurationMs  int
+	TrackNumber int
+	DiscNumber  int
 }
 
 type SearchResponse struct {
@@ -87,6 +90,8 @@ type rawTrack struct {
 	Version             string  `json:"version"`
 	Duration            int     `json:"duration"`
 	TrackNumber         int     `json:"track_number"`
+	MediaNumber         int     `json:"media_number"`
+	DiscNumber          int     `json:"disc_number"`
 	MaximumBitDepth     int     `json:"maximum_bit_depth"`
 	MaximumSamplingRate float64 `json:"maximum_sampling_rate"`
 	Hires               bool    `json:"hires"`
@@ -827,12 +832,18 @@ func (c *Client) doSearch(ctx context.Context, query string, token string) ([]Tr
 			artist = raw.Album.Artist.Name
 		}
 
+		discNum := raw.MediaNumber
+		if discNum == 0 {
+			discNum = raw.DiscNumber
+		}
+
 		items = append(items, TrackItem{
 			ID:                  id,
 			Title:               raw.Title,
 			Version:             raw.Version,
 			Duration:            raw.Duration,
 			TrackNumber:         raw.TrackNumber,
+			DiscNumber:          discNum,
 			MaximumBitDepth:     raw.MaximumBitDepth,
 			MaximumSamplingRate: raw.MaximumSamplingRate,
 			Hires:               raw.Hires || raw.HiresStreamable,
@@ -1050,9 +1061,15 @@ func cleanString(s string) string {
 }
 
 func normalizeAlbumKey(artist, album string) string {
-	primary := matching.PrimaryArtist(artist)
-	cleanAlb := matching.StripQualifiers(album)
-	return strings.ToLower(strings.TrimSpace(primary + "|" + cleanAlb))
+	primary := matching.Normalize(matching.PrimaryArtist(artist))
+	if primary == "" {
+		primary = strings.ToLower(strings.TrimSpace(matching.PrimaryArtist(artist)))
+	}
+	cleanAlb := matching.Normalize(matching.StripQualifiers(album))
+	if cleanAlb == "" {
+		cleanAlb = strings.ToLower(strings.TrimSpace(matching.StripQualifiers(album)))
+	}
+	return primary + "|" + cleanAlb
 }
 
 // FindBestTrack searches arcod for a track matching artist and title.
@@ -1144,6 +1161,43 @@ func buildSearchQueries(q MatchQuery) []string {
 	return queries
 }
 
+func fullTrackTitle(t *TrackItem) string {
+	fullTitle := strings.TrimSpace(t.Title)
+	if t.Version != "" && !strings.Contains(strings.ToLower(fullTitle), strings.ToLower(t.Version)) {
+		fullTitle = strings.TrimSpace(fullTitle + " (" + t.Version + ")")
+	}
+	return fullTitle
+}
+
+func trackArtistMatches(targetArtist string, t *TrackItem) bool {
+	return matching.ArtistsMatch(targetArtist, t.Artist) ||
+		(t.AlbumArtist != "" && matching.ArtistsMatch(targetArtist, t.AlbumArtist))
+}
+
+func hasVariantConflict(t *TrackItem, fullTitle, targetTitle, targetContext string) bool {
+	if mismatch, hardReject := matching.HasUnrequestedVariant(fullTitle, targetTitle); mismatch || hardReject {
+		return true
+	}
+	if t.Album != "" {
+		if mismatch, hardReject := matching.HasUnrequestedVariant(t.Album, targetContext); mismatch || hardReject {
+			return true
+		}
+	}
+	return false
+}
+
+func flacResolution(t *TrackItem) (bitDepth int, sampleTenths int) {
+	bitDepth = t.MaximumBitDepth
+	if bitDepth <= 0 {
+		bitDepth = 16
+	}
+	sampleTenths = int(t.MaximumSamplingRate*10 + 0.5)
+	if sampleTenths <= 0 {
+		sampleTenths = 441
+	}
+	return bitDepth, sampleTenths
+}
+
 func pickBestMatch(results []TrackItem, q MatchQuery) *TrackItem {
 	var best *TrackItem
 	bestScore := -1
@@ -1151,62 +1205,35 @@ func pickBestMatch(results []TrackItem, q MatchQuery) *TrackItem {
 	targetContext := strings.TrimSpace(q.Title + " " + q.Album)
 	targetSec := q.DurationMs / 1000
 
+	// Pass 1: Standard title-matched search (preferred whenever titles share script/spelling).
 	for i := range results {
 		t := &results[i]
-		if !t.Streamable {
+		if !t.Streamable || !trackArtistMatches(q.Artist, t) {
 			continue
 		}
 
-		// Artist check against performer OR album artist (soundtracks/features).
-		artistMatches := matching.ArtistsMatch(q.Artist, t.Artist) ||
-			(t.AlbumArtist != "" && matching.ArtistsMatch(q.Artist, t.AlbumArtist))
-		if !artistMatches {
-			continue
-		}
-
-		fullTitle := strings.TrimSpace(t.Title)
-		if t.Version != "" && !strings.Contains(strings.ToLower(fullTitle), strings.ToLower(t.Version)) {
-			fullTitle = strings.TrimSpace(fullTitle + " (" + t.Version + ")")
-		}
-
+		fullTitle := fullTrackTitle(t)
 		titleQuality := matching.TitleMatchQuality(q.Title, fullTitle)
 		if t.Title != fullTitle {
 			if q2 := matching.TitleMatchQuality(q.Title, t.Title); q2 > titleQuality {
 				titleQuality = q2
 			}
 		}
-		if titleQuality == 0 {
+		if titleQuality == 0 || hasVariantConflict(t, fullTitle, q.Title, targetContext) {
 			continue
 		}
 
-		// Reject unrequested musical variants (live, remix, karaoke, instrumental, cover, etc.)
-		// so studio tracks aren't mis-matched to live/cover versions and can fall back cleanly.
-		if mismatch, hardReject := matching.HasUnrequestedVariant(fullTitle, q.Title); mismatch || hardReject {
-			continue
-		}
-		if t.Album != "" {
-			if mismatch, hardReject := matching.HasUnrequestedVariant(t.Album, targetContext); mismatch || hardReject {
-				continue
-			}
-		}
-
-		// Score by exact FLAC bit depth & sample rate so highest FLAC always wins.
-		bitDepth := t.MaximumBitDepth
-		if bitDepth <= 0 {
-			bitDepth = 16
-		}
-		sampleTenths := int(t.MaximumSamplingRate*10 + 0.5)
-		if sampleTenths <= 0 {
-			sampleTenths = 441
-		}
+		bitDepth, sampleTenths := flacResolution(t)
 		score := bitDepth*1000 + sampleTenths + titleQuality*30
 
 		if q.Album != "" && t.Album != "" && matching.TitlesMatch(q.Album, t.Album) {
 			score += 500
 		}
-
 		if t.AlbumArtist != "" && matching.ArtistsMatch(q.Artist, t.AlbumArtist) {
 			score += 50
+		}
+		if q.TrackNumber > 0 && t.TrackNumber == q.TrackNumber {
+			score += 100
 		}
 
 		if targetSec > 0 && t.Duration > 0 {
@@ -1222,6 +1249,68 @@ func pickBestMatch(results []TrackItem, q MatchQuery) *TrackItem {
 			case diff > 45 && float64(diff) > 0.35*float64(targetSec):
 				score -= 20000
 			}
+		}
+
+		if best == nil || score > bestScore {
+			bestScore = score
+			best = t
+		}
+	}
+
+	if best != nil {
+		return best
+	}
+
+	// Pass 2: Cross-language / cross-script album position + duration fallback.
+	// Handles albums where the metadata provider uses English/romanized titles while
+	// Arcod uses native script (or vice versa, in any language) while artist, album,
+	// track number, and duration align tightly.
+	if strings.TrimSpace(q.Album) == "" || q.TrackNumber <= 0 || targetSec <= 0 {
+		return nil
+	}
+
+	maxDurationDiff := 5
+	if targetSec < 20 {
+		maxDurationDiff = 2
+	}
+
+	for i := range results {
+		t := &results[i]
+		if !t.Streamable || !trackArtistMatches(q.Artist, t) {
+			continue
+		}
+		if t.Album == "" || !matching.TitlesMatch(q.Album, t.Album) {
+			continue
+		}
+		if t.TrackNumber <= 0 || t.TrackNumber != q.TrackNumber {
+			continue
+		}
+		if q.DiscNumber > 0 && t.DiscNumber > 0 && q.DiscNumber != t.DiscNumber {
+			continue
+		}
+		if t.Duration <= 0 {
+			continue
+		}
+		diff := t.Duration - targetSec
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > maxDurationDiff {
+			continue
+		}
+
+		fullTitle := fullTrackTitle(t)
+		if hasVariantConflict(t, fullTitle, q.Title, targetContext) {
+			continue
+		}
+
+		bitDepth, sampleTenths := flacResolution(t)
+		score := (maxDurationDiff-diff)*2000 + bitDepth*100 + sampleTenths/10
+		if q.DiscNumber > 0 && t.DiscNumber == q.DiscNumber {
+			score += 500
+		}
+		if t.AlbumArtist != "" && matching.ArtistsMatch(q.Artist, t.AlbumArtist) {
+			score += 50
 		}
 
 		if best == nil || score > bestScore {

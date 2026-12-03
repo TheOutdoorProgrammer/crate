@@ -1557,3 +1557,120 @@ func TestGetMaxConcurrentDownloadsSetting(t *testing.T) {
 		t.Errorf("expected 7 fallback from invalid value, got %d", n)
 	}
 }
+
+type queryRecordingArcodProvider struct {
+	fakeArcodProvider
+	mu            sync.Mutex
+	queries       []string
+	matchQueries  []arcod.MatchQuery
+	searchResults map[string][]arcod.TrackItem
+}
+
+func (q *queryRecordingArcodProvider) Search(ctx context.Context, query string) ([]arcod.TrackItem, error) {
+	q.mu.Lock()
+	q.queries = append(q.queries, query)
+	res := q.searchResults[query]
+	q.mu.Unlock()
+	return res, nil
+}
+
+func (q *queryRecordingArcodProvider) FindBestTrackMatch(ctx context.Context, mq arcod.MatchQuery) (*arcod.TrackItem, error) {
+	q.mu.Lock()
+	q.matchQueries = append(q.matchQueries, mq)
+	q.mu.Unlock()
+	return q.bestTrack, nil
+}
+
+func TestArcodPassesTrackAndDiscNumbersAndManualCustomQuery(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}
+	database, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	q := db.NewQueries(database)
+	_ = q.SetSetting("slskd_enabled", "false")
+
+	artist := &models.Artist{Name: "Fujii Kaze", Provider: "test", ProviderID: "ar-fk", Status: models.ArtistStatusWatched}
+	_ = q.CreateArtist(artist)
+	album := &models.Album{ArtistID: artist.ID, Title: "LOVE ALL SERVE ALL", Provider: "test", ProviderID: "al-lasa", RecordType: "album", Status: models.AlbumStatusWatched}
+	_ = q.CreateAlbum(album)
+	track := &models.Track{
+		AlbumID:     album.ID,
+		Title:       "Kirari",
+		TrackNumber: 1,
+		DiscNumber:  1,
+		DurationMs:  227000,
+		Provider:    "test",
+		ProviderID:  "tr-kirari",
+		Status:      models.TrackStatusWanted,
+	}
+	_ = q.CreateTrack(track)
+
+	srv := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(srv.Close)
+
+	rec := &queryRecordingArcodProvider{
+		fakeArcodProvider: fakeArcodProvider{
+			enabled:   true,
+			bestTrack: &arcod.TrackItem{ID: 777, Title: "きらり", Artist: "Fujii Kaze"},
+		},
+		searchResults: map[string][]arcod.TrackItem{
+			"Fujii Kaze LOVE ALL SERVE ALL": {
+				{ID: 777, Title: "きらり", Artist: "Fujii Kaze", Album: "LOVE ALL SERVE ALL", TrackNumber: 1, Duration: 227, MaximumBitDepth: 24, MaximumSamplingRate: 48, Streamable: true},
+				{ID: 778, Title: "まつり", Artist: "Fujii Kaze", Album: "LOVE ALL SERVE ALL", TrackNumber: 2, Duration: 225, MaximumBitDepth: 24, MaximumSamplingRate: 48, Streamable: true},
+			},
+			"きらり": {
+				{ID: 777, Title: "きらり", Artist: "Fujii Kaze", Album: "LOVE ALL SERVE ALL", TrackNumber: 1, Duration: 227, MaximumBitDepth: 24, MaximumSamplingRate: 48, Streamable: true},
+			},
+		},
+	}
+
+	dl := NewService(q, slskd.NewClient(srv.URL, "key"), &noopTestOrganizer{}, nil)
+	dl.SetDownloadsDir(t.TempDir())
+	dl.SetArcod(rec)
+	dl.SetSyncMode(true)
+
+	// 1. Default manual search on "Kirari" falls back to album query when "Fujii Kaze Kirari" returns empty
+	searchID, _, err := dl.StartManualSearch(context.Background(), track.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := dl.PollManualSearch(context.Background(), track.ID, searchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 2 {
+		t.Fatalf("expected 2 fallback album results from arcod, got %d", len(resp.Results))
+	}
+	if !strings.Contains(resp.Results[0].Filename, "arcod:777/") {
+		t.Errorf("expected track 1 (arcod:777) ranked first, got %s", resp.Results[0].Filename)
+	}
+	dl.CleanupSearch(context.Background(), searchID)
+
+	// 2. Custom query ("きらり") is forwarded to Arcod directly without reusing stale cache
+	searchID2, q2, err := dl.StartManualSearch(context.Background(), track.ID, "きらり")
+	if err != nil || q2 != "きらり" {
+		t.Fatalf("expected custom query 'きらり', got %q err=%v", q2, err)
+	}
+	resp2, err := dl.PollManualSearch(context.Background(), track.ID, searchID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp2.Results) != 1 || !strings.Contains(resp2.Results[0].Filename, "arcod:777/") {
+		t.Fatalf("expected 1 custom-query result for 'きらり', got %+v", resp2.Results)
+	}
+
+	// 3. Auto-download passes TrackNumber and DiscNumber into MatchQuery
+	_ = q.EnqueueDownload(track.ID)
+	items, _ := q.ListDownloads("pending")
+	if err := dl.process(context.Background(), items[0]); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.matchQueries) != 1 || rec.matchQueries[0].TrackNumber != 1 || rec.matchQueries[0].DiscNumber != 1 {
+		t.Errorf("expected TrackNumber=1, DiscNumber=1 passed to FindBestTrackMatch, got %+v", rec.matchQueries)
+	}
+}
+

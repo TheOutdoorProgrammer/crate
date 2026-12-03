@@ -73,6 +73,16 @@ var hardRejectVariants = map[string]bool{
 	"8d":           true,
 }
 
+// hasNonLatinLetter reports whether s contains any letter outside the Latin script.
+func hasNonLatinLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) && !unicode.In(r, unicode.Latin) {
+			return true
+		}
+	}
+	return false
+}
+
 // FoldLatinDiacritics decomposes Latin accents and drops combining marks in the
 // U+0300..U+036F block while leaving non-Latin combining marks (such as Indic
 // vowel signs and virama) untouched.
@@ -345,7 +355,7 @@ func titleTokenVariants(s string) [][]string {
 				continue
 			}
 			leadToks := tokenize(lead, true)
-			if len(leadToks) >= 2 || (len(leadToks) == 1 && len([]rune(leadToks[0])) >= 4) {
+			if len(leadToks) >= 2 || (len(leadToks) == 1 && (len([]rune(leadToks[0])) >= 4 || (hasNonLatinLetter(leadToks[0]) && len([]rune(leadToks[0])) >= 2))) {
 				add(leadToks)
 			}
 		}

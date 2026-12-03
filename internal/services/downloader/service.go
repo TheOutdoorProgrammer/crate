@@ -107,15 +107,21 @@ type arcodCacheEntry struct {
 	cachedAt time.Time
 }
 
+type manualSearchParams struct {
+	query    string
+	isCustom bool
+}
+
 type Service struct {
-	queries          *db.Queries
-	slskd            *slskd.Client
-	organizer        Organizer
-	activityLog      *activity.Log
-	notifiers        []PostDownloadNotifier
-	arcod            ArcodProvider
-	downloadsDir     string
-	arcodSearchCache sync.Map
+	queries             *db.Queries
+	slskd               *slskd.Client
+	organizer           Organizer
+	activityLog         *activity.Log
+	notifiers           []PostDownloadNotifier
+	arcod               ArcodProvider
+	downloadsDir        string
+	arcodSearchCache    sync.Map
+	manualSearchQueries sync.Map
 
 	activeJobs         map[int64]context.CancelFunc
 	jobsMu             sync.Mutex
@@ -750,10 +756,12 @@ func (s *Service) startSlskdSearch(ctx context.Context, d models.DownloadQueueIt
 func (s *Service) tryArcodDownload(ctx context.Context, d models.DownloadQueueItem, track *models.Track) (arcodOutcome, error) {
 	slog.Info("downloader: checking arcod source", "artist", track.ArtistName, "title", track.Title, "album", track.AlbumTitle, "track_id", track.ID)
 	arcodTrack, err := s.arcod.FindBestTrackMatch(ctx, arcod.MatchQuery{
-		Artist:     track.ArtistName,
-		Title:      track.Title,
-		Album:      track.AlbumTitle,
-		DurationMs: track.DurationMs,
+		Artist:      track.ArtistName,
+		Title:       track.Title,
+		Album:       track.AlbumTitle,
+		DurationMs:  track.DurationMs,
+		TrackNumber: track.TrackNumber,
+		DiscNumber:  track.DiscNumber,
 	})
 	if err != nil {
 		var rlErr *arcod.RateLimitError
@@ -1090,7 +1098,10 @@ type ManualSearchResult struct {
 
 const arcodOnlySearchID = "arcod-only"
 
-// ManualSearch runs a search across enabled download sources and returns scored results.
+func manualSearchKey(trackID int64, searchID string) string {
+	return fmt.Sprintf("%d|%s", trackID, searchID)
+}
+
 // StartManualSearch kicks off an slskd search (or returns a virtual search ID if only Arcod is enabled).
 // If customQuery is non-empty, it is used instead of the default "artist title" query.
 func (s *Service) StartManualSearch(ctx context.Context, trackID int64, customQuery string) (string, string, error) {
@@ -1098,9 +1109,11 @@ func (s *Service) StartManualSearch(ctx context.Context, trackID int64, customQu
 	if err != nil {
 		return "", "", err
 	}
+	trimmedCustom := strings.TrimSpace(customQuery)
+	isCustom := trimmedCustom != ""
 	query := matching.CleanSearchQuery(track.ArtistName, track.Title)
-	if customQuery != "" {
-		query = customQuery
+	if isCustom {
+		query = trimmedCustom
 	}
 
 	slskdOn := s.isSlskdEnabled()
@@ -1108,19 +1121,24 @@ func (s *Service) StartManualSearch(ctx context.Context, trackID int64, customQu
 	if !slskdOn && !arcodOn {
 		return "", "", fmt.Errorf("all download sources are disabled")
 	}
-	if !slskdOn {
-		return arcodOnlySearchID, query, nil
+	searchID := arcodOnlySearchID
+	if slskdOn {
+		search, err := s.slskd.StartSearch(ctx, query)
+		if err != nil {
+			if !arcodOn {
+				return "", "", fmt.Errorf("start search: %w", err)
+			}
+			slog.Warn("downloader: slskd manual search failed, falling back to arcod-only", "error", err)
+		} else {
+			searchID = search.ID
+		}
 	}
 
-	search, err := s.slskd.StartSearch(ctx, query)
-	if err != nil {
-		if arcodOn {
-			slog.Warn("downloader: slskd manual search failed, falling back to arcod-only", "error", err)
-			return arcodOnlySearchID, query, nil
-		}
-		return "", "", fmt.Errorf("start search: %w", err)
-	}
-	return search.ID, query, nil
+	s.manualSearchQueries.Store(manualSearchKey(trackID, searchID), manualSearchParams{
+		query:    query,
+		isCustom: isCustom,
+	})
+	return searchID, query, nil
 }
 
 // ManualSearchResponse holds scored results plus completion status.
@@ -1140,7 +1158,7 @@ func (s *Service) PollManualSearch(ctx context.Context, trackID int64, searchID 
 
 	var arcodRes []ManualSearchResult
 	if s.isArcodEnabled() {
-		arcodRes = s.getArcodManualResults(ctx, trackID, track)
+		arcodRes = s.getArcodManualResults(ctx, trackID, searchID, track)
 	}
 
 	if searchID == arcodOnlySearchID {
@@ -1184,21 +1202,51 @@ func (s *Service) PollManualSearch(ctx context.Context, trackID int64, searchID 
 	}, nil
 }
 
-func (s *Service) getArcodManualResults(ctx context.Context, trackID int64, track *models.Track) []ManualSearchResult {
-	if val, ok := s.arcodSearchCache.Load(trackID); ok {
+func (s *Service) getArcodManualResults(ctx context.Context, trackID int64, searchID string, track *models.Track) []ManualSearchResult {
+	query := matching.CleanSearchQuery(track.ArtistName, track.Title)
+	isCustom := false
+	if val, ok := s.manualSearchQueries.Load(manualSearchKey(trackID, searchID)); ok {
+		params := val.(manualSearchParams)
+		if strings.TrimSpace(params.query) != "" {
+			query = params.query
+			isCustom = params.isCustom
+		}
+	}
+
+	cacheKey := fmt.Sprintf("%d|%s", trackID, query)
+	if val, ok := s.arcodSearchCache.Load(cacheKey); ok {
 		entry := val.(arcodCacheEntry)
 		if time.Since(entry.cachedAt) < 2*time.Minute {
 			return entry.results
 		}
 	}
 
-	query := matching.CleanSearchQuery(track.ArtistName, track.Title)
 	items, err := s.arcod.Search(ctx, query)
 	if err != nil {
 		slog.Warn("downloader: arcod manual search error", "error", err)
 		return nil
 	}
 
+	hasStreamable := false
+	for _, it := range items {
+		if it.Streamable {
+			hasStreamable = true
+			break
+		}
+	}
+
+	// For cross-language/cross-script tracks, default title search may return nothing;
+	// fall back to searching by album so the user can pick any track directly.
+	if !hasStreamable && !isCustom && strings.TrimSpace(track.AlbumTitle) != "" {
+		albumQuery := matching.CleanSearchQuery(matching.PrimaryArtist(track.ArtistName), matching.StripQualifiers(track.AlbumTitle))
+		if albumQuery != "" && !strings.EqualFold(albumQuery, query) {
+			if albumItems, albumErr := s.arcod.Search(ctx, albumQuery); albumErr == nil && len(albumItems) > 0 {
+				items = albumItems
+			}
+		}
+	}
+
+	targetSec := track.DurationMs / 1000
 	var results []ManualSearchResult
 	for _, item := range items {
 		if !item.Streamable {
@@ -1226,6 +1274,21 @@ func (s *Service) getArcodManualResults(ctx context.Context, trackID int64, trac
 			score = 126
 		} else if sampleRate >= 48000 {
 			score = 122
+		}
+		if matching.TitlesMatch(track.Title, item.Title) {
+			score += 30
+		} else if track.AlbumTitle != "" && item.Album != "" && matching.TitlesMatch(track.AlbumTitle, item.Album) &&
+			track.TrackNumber > 0 && item.TrackNumber == track.TrackNumber {
+			score += 25
+		}
+		if targetSec > 0 && item.Duration > 0 {
+			diff := item.Duration - targetSec
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= 5 {
+				score += 20
+			}
 		}
 		results = append(results, ManualSearchResult{
 			Username:      "arcod (Direct FLAC)",
@@ -1255,16 +1318,26 @@ func (s *Service) getArcodManualResults(ctx context.Context, trackID int64, trac
 		return results[i].SampleRate > results[j].SampleRate
 	})
 
-	s.arcodSearchCache.Store(trackID, arcodCacheEntry{
+	s.arcodSearchCache.Store(cacheKey, arcodCacheEntry{
 		results:  results,
 		cachedAt: time.Now(),
 	})
 	return results
 }
 
-// CleanupSearch deletes an slskd search.
+// CleanupSearch deletes an slskd search and releases stored manual query metadata.
 func (s *Service) CleanupSearch(ctx context.Context, searchID string) {
-	if searchID == "" || searchID == arcodOnlySearchID || !s.isSlskdEnabled() {
+	if searchID == "" {
+		return
+	}
+	suffix := "|" + searchID
+	s.manualSearchQueries.Range(func(k, _ any) bool {
+		if ks, ok := k.(string); ok && strings.HasSuffix(ks, suffix) {
+			s.manualSearchQueries.Delete(k)
+		}
+		return true
+	})
+	if searchID == arcodOnlySearchID || !s.isSlskdEnabled() {
 		return
 	}
 	_ = s.slskd.DeleteSearch(ctx, searchID)
@@ -1345,10 +1418,12 @@ func (s *Service) ManualDownload(ctx context.Context, trackID int64, username, f
 		}
 		if arcodID == 0 {
 			best, err := s.arcod.FindBestTrackMatch(ctx, arcod.MatchQuery{
-				Artist:     track.ArtistName,
-				Title:      track.Title,
-				Album:      track.AlbumTitle,
-				DurationMs: track.DurationMs,
+				Artist:      track.ArtistName,
+				Title:       track.Title,
+				Album:       track.AlbumTitle,
+				DurationMs:  track.DurationMs,
+				TrackNumber: track.TrackNumber,
+				DiscNumber:  track.DiscNumber,
 			})
 			if err == nil && best != nil {
 				arcodID = best.ID
