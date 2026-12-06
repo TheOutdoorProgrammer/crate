@@ -1,3 +1,4 @@
+import { lazy } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -5,14 +6,17 @@ import Layout from './components/Layout';
 import { ToastProvider } from './components/Toast';
 import { SystemProvider } from './context/SystemContext';
 import Library from './pages/Library';
-import Search from './pages/Search';
-import BrowseArtist from './pages/BrowseArtist';
-import BrowseAlbum from './pages/BrowseAlbum';
-import ArtistDetail from './pages/ArtistDetail';
-import AlbumDetail from './pages/AlbumDetail';
-import Downloads from './pages/Downloads';
-import Settings from './pages/Settings';
-import BlockedSources from './pages/BlockedSources';
+
+// Route-level code splitting: only the landing page ships in the initial
+// bundle; every other page loads on first navigation (then stays cached).
+const Search = lazy(() => import('./pages/Search'));
+const BrowseArtist = lazy(() => import('./pages/BrowseArtist'));
+const BrowseAlbum = lazy(() => import('./pages/BrowseAlbum'));
+const ArtistDetail = lazy(() => import('./pages/ArtistDetail'));
+const AlbumDetail = lazy(() => import('./pages/AlbumDetail'));
+const Downloads = lazy(() => import('./pages/Downloads'));
+const Settings = lazy(() => import('./pages/Settings'));
+const BlockedSources = lazy(() => import('./pages/BlockedSources'));
 
 const queryClient = new QueryClient({
   defaultOptions: {

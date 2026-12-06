@@ -37,13 +37,24 @@ export default function AlbumDetail() {
     queryKey: ['album', id],
     queryFn: () => api.getAlbum(Number(id)),
     enabled: !!id,
-    refetchInterval: 8_000,
+    // Poll quickly only while a track on this album is in flight.
+    refetchInterval: (query) =>
+      query.state.data?.tracks?.some((t: Track) => t.status === 'downloading') ? 4_000 : 30_000,
   });
 
   const { data: downloads } = useQuery({
     queryKey: ['downloads'],
     queryFn: () => api.listDownloads(),
-    refetchInterval: 4_000,
+    refetchInterval: (query) =>
+      query.state.data?.some(
+        (d) =>
+          d.status === 'downloading' ||
+          d.status === 'searching' ||
+          d.status === 'pending' ||
+          d.status === 'organizing'
+      )
+        ? 4_000
+        : 20_000,
   });
 
   const hasActiveDownloads =
@@ -469,7 +480,7 @@ export default function AlbumDetail() {
           <div className="flex items-center gap-4 min-w-0">
             <div className="w-20 h-20 md:w-24 md:h-24 rounded-xl bg-zinc-800 overflow-hidden shrink-0 border border-white/[0.08]">
               {album.cover_url ? (
-                <img
+                <img loading="lazy" decoding="async"
                   src={album.cover_url}
                   alt={album.title}
                   className="w-full h-full object-cover"
@@ -626,7 +637,7 @@ export default function AlbumDetail() {
                 >
                   <div className="w-9 h-9 rounded-lg bg-zinc-800 overflow-hidden shrink-0">
                     {sib.cover_url && (
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={sib.cover_url}
                         alt=""
                         className="w-full h-full object-cover"

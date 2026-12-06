@@ -14,7 +14,11 @@ func SPAHandler(fsys fs.FS) http.HandlerFunc {
 
 		if f, err := fsys.Open(path); err == nil {
 			f.Close()
-			if path == "" || path == "index.html" {
+			if strings.HasPrefix(path, "assets/") {
+				// Vite emits content-hashed filenames under assets/, so they
+				// can be cached forever; a new build produces new names.
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if path == "" || path == "index.html" {
 				w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 				w.Header().Set("Pragma", "no-cache")
 				w.Header().Set("Expires", "0")

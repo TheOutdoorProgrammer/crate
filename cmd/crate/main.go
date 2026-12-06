@@ -92,6 +92,7 @@ func main() {
 		go maClient.Run(ctx)
 	}
 
+	go providerMgr.RunHealthMonitor(ctx, 15*time.Second)
 	go dl.Run(ctx, 10*time.Second)
 
 	sched := scheduler.NewService(queries, providerMgr, actLog, cfg.LibraryPath, cfg.ScanInterval)

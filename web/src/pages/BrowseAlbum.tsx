@@ -105,7 +105,7 @@ export default function BrowseAlbum() {
           <div className="flex items-center gap-4 flex-1 min-w-0">
             <div className="w-20 h-20 md:w-24 md:h-24 rounded-xl bg-zinc-800 overflow-hidden shrink-0 border border-white/[0.08]">
               {album.cover_url ? (
-                <img src={album.cover_url} alt={album.title} className="w-full h-full object-cover" />
+                <img loading="lazy" decoding="async" src={album.cover_url} alt={album.title} className="w-full h-full object-cover" />
               ) : (
                 <div className="w-full h-full flex items-center justify-center text-zinc-600">
                   <IconDisc className="w-8 h-8" />

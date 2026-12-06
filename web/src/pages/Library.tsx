@@ -615,7 +615,7 @@ function ArtistCard({
       <div className="flex items-center gap-3 min-w-0">
         <div className="w-12 h-12 rounded-xl bg-zinc-800 overflow-hidden shrink-0 border border-white/[0.06]">
           {artist.image_url ? (
-            <img src={artist.image_url} alt={artist.name} className="w-full h-full object-cover" />
+            <img loading="lazy" decoding="async" src={artist.image_url} alt={artist.name} className="w-full h-full object-cover" />
           ) : (
             <div className="w-full h-full flex items-center justify-center text-zinc-600">
               <IconLibrary className="w-5 h-5" />
@@ -672,7 +672,7 @@ function ArtistRow({
     >
       <div className="w-11 h-11 rounded-full bg-zinc-800 overflow-hidden shrink-0 border border-white/[0.06]">
         {artist.image_url ? (
-          <img src={artist.image_url} alt={artist.name} className="w-full h-full object-cover" />
+          <img loading="lazy" decoding="async" src={artist.image_url} alt={artist.name} className="w-full h-full object-cover" />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-zinc-600">
             <IconLibrary className="w-5 h-5" />

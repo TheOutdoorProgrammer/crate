@@ -35,7 +35,20 @@ type providerConn struct {
 	info   ProviderInfo
 	conn   *grpc.ClientConn
 	client pb.MusicProviderClient
+
+	// Health is cached so request handlers never block on a gRPC round-trip.
+	// healthy/checkedAt are guarded by healthMu; refreshing guards against
+	// concurrent refreshes (single-flight per provider).
+	healthMu   sync.Mutex
+	healthy    bool
+	checkedAt  time.Time
+	refreshing bool
 }
+
+// healthTTL is how long a cached health verdict is served before a background
+// refresh is triggered. Stale verdicts are still served (stale-while-revalidate)
+// so callers never wait on the network.
+const healthTTL = 15 * time.Second
 
 // LocalProvider is the reserved provider name for entities created by the
 // library importer rather than fetched from a real metadata provider. It is
@@ -95,42 +108,105 @@ func (m *Manager) RegisterProvider(ctx context.Context, name, address string) er
 			Address:     address,
 			Healthy:     true,
 		},
-		conn:   conn,
-		client: client,
+		conn:      conn,
+		client:    client,
+		healthy:   true,
+		checkedAt: time.Now(),
 	}
 
 	slog.Info("provider registered", "name", info.Name, "display_name", info.DisplayName, "version", info.Version)
 	return nil
 }
 
-func (m *Manager) ListProviders() []ProviderInfo {
+func (m *Manager) snapshot() []*providerConn {
 	m.mu.RLock()
-	snapshot := make([]*providerConn, 0, len(m.providers))
+	defer m.mu.RUnlock()
+	out := make([]*providerConn, 0, len(m.providers))
 	for _, p := range m.providers {
-		snapshot = append(snapshot, p)
+		out = append(out, p)
 	}
-	m.mu.RUnlock()
+	return out
+}
 
+// ListProviders returns every registered provider with its cached health.
+// It never blocks on the network.
+func (m *Manager) ListProviders() []ProviderInfo {
 	var infos []ProviderInfo
-	for _, p := range snapshot {
+	for _, p := range m.snapshot() {
 		info := p.info
-		info.Healthy = m.checkHealth(p)
+		info.Healthy = m.cachedHealth(p)
 		infos = append(infos, info)
 	}
 	return infos
 }
 
+// IsHealthy reports the cached health of a provider. It never blocks on the
+// network: a stale verdict triggers an asynchronous refresh and is returned
+// as-is until the refresh completes.
 func (m *Manager) IsHealthy(name string) bool {
 	if name == LocalProvider {
 		return true
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	p, ok := m.providers[name]
+	m.mu.RUnlock()
 	if !ok {
 		return false
 	}
-	return m.checkHealth(p)
+	return m.cachedHealth(p)
+}
+
+func (m *Manager) cachedHealth(p *providerConn) bool {
+	p.healthMu.Lock()
+	healthy := p.healthy
+	stale := time.Since(p.checkedAt) > healthTTL
+	start := stale && !p.refreshing
+	if start {
+		p.refreshing = true
+	}
+	p.healthMu.Unlock()
+	if start {
+		go m.refreshHealth(p)
+	}
+	return healthy
+}
+
+func (m *Manager) refreshHealth(p *providerConn) {
+	ok := m.checkHealth(p)
+	p.healthMu.Lock()
+	if p.healthy != ok {
+		slog.Info("provider health changed", "name", p.info.Name, "healthy", ok)
+	}
+	p.healthy = ok
+	p.checkedAt = time.Now()
+	p.refreshing = false
+	p.healthMu.Unlock()
+}
+
+// RunHealthMonitor proactively refreshes every provider's health on an
+// interval so cached verdicts stay fresh even when nobody is asking.
+// Call in a goroutine.
+func (m *Manager) RunHealthMonitor(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			for _, p := range m.snapshot() {
+				p.healthMu.Lock()
+				start := !p.refreshing
+				if start {
+					p.refreshing = true
+				}
+				p.healthMu.Unlock()
+				if start {
+					go m.refreshHealth(p)
+				}
+			}
+		}
+	}
 }
 
 func (m *Manager) checkHealth(p *providerConn) bool {

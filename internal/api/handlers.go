@@ -162,68 +162,41 @@ func (s *Server) recordActivity(action, entityType string, entityID int64, detai
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	artists, _ := s.queries.ListArtists()
-	downloads, _ := s.queries.ListDownloads("")
-	wanted, _ := s.queries.ListWantedTracks()
-
-	pending := 0
-	searching := 0
-	downloading := 0
-	organizing := 0
-	failed := 0
-	complete := 0
-	paused := 0
-	for _, d := range downloads {
-		switch d.Status {
-		case models.DownloadStatusPending:
-			pending++
-		case models.DownloadStatusSearching:
-			searching++
-		case models.DownloadStatusDownloading:
-			downloading++
-		case models.DownloadStatusOrganizing:
-			organizing++
-		case models.DownloadStatusFailed:
-			failed++
-		case models.DownloadStatusComplete:
-			complete++
-		case models.DownloadStatusPaused:
-			paused++
-		}
+	summary, err := s.queries.GetStatusSummary()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load status")
+		return
 	}
+	dls := summary.DownloadsByStatus
+	pending := dls[string(models.DownloadStatusPending)]
+	searching := dls[string(models.DownloadStatusSearching)]
+	downloading := dls[string(models.DownloadStatusDownloading)]
+	organizing := dls[string(models.DownloadStatusOrganizing)]
+	failed := dls[string(models.DownloadStatusFailed)]
+	complete := dls[string(models.DownloadStatusComplete)]
+	paused := dls[string(models.DownloadStatusPaused)]
 	active := searching + downloading
 
 	downloadsPaused := false
-	if s.queries != nil {
-		if v, err := s.queries.GetSetting("downloads_paused"); err == nil && v == "true" {
-			downloadsPaused = true
-		}
+	if v, err := s.queries.GetSetting("downloads_paused"); err == nil && v == "true" {
+		downloadsPaused = true
 	}
 	syncPaused := false
-	if s.queries != nil {
-		if v, err := s.queries.GetSetting("sync_discography_paused"); err == nil && v == "true" {
-			syncPaused = true
-		}
+	if v, err := s.queries.GetSetting("sync_discography_paused"); err == nil && v == "true" {
+		syncPaused = true
 	}
 
-	totalTracks := 0
-	ownedTracks := 0
-	unlinkedArtists := 0
+	unlinkedArtists := summary.ArtistsByProvider[provider.LocalProvider]
 	orphanedArtists := 0
-	healthCache := make(map[string]bool)
-	for _, a := range artists {
-		totalTracks += a.TotalTracks
-		ownedTracks += a.OwnedTracks
-		if a.Provider == provider.LocalProvider {
-			unlinkedArtists++
-		}
-		if _, ok := healthCache[a.Provider]; !ok {
-			healthCache[a.Provider] = s.providers.IsHealthy(a.Provider)
-		}
-		if !healthCache[a.Provider] {
-			orphanedArtists++
+	for p, n := range summary.ArtistsByProvider {
+		if !s.providers.IsHealthy(p) {
+			orphanedArtists += n
 		}
 	}
+	totalTracks := summary.TotalTracks
+	ownedTracks := summary.OwnedTracks
+	artistsCount := summary.ArtistsCount
+	wantedTracks := summary.WantedTracks
 
 	unhealthyProviders := 0
 	for _, p := range s.providers.ListProviders() {
@@ -235,10 +208,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":                "ok",
 		"version":               s.version,
-		"artists_count":         len(artists),
+		"artists_count":         artistsCount,
 		"total_tracks":          totalTracks,
 		"owned_tracks":          ownedTracks,
-		"wanted_tracks":         len(wanted),
+		"wanted_tracks":         wantedTracks,
 		"pending_downloads":     pending,
 		"active_downloads":      active,
 		"searching_downloads":   searching,
@@ -1195,9 +1168,9 @@ func (s *Server) handleGetArtist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	albums, _ := s.queries.ListAlbumsByArtist(id)
+	tracksByAlbum, _ := s.queries.ListTracksByArtist(id)
 	for i := range albums {
-		tracks, _ := s.queries.ListTracksByAlbum(albums[i].ID)
-		albums[i].Tracks = tracks
+		albums[i].Tracks = tracksByAlbum[albums[i].ID]
 	}
 	artist.Albums = albums
 	artist.Orphaned = !s.providers.IsHealthy(artist.Provider)

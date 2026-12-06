@@ -92,6 +92,7 @@ func (s *Server) setupRouter() chi.Router {
 	r.Use(middleware.RequestID)
 	r.Use(structuredLogger)
 	r.Use(middleware.Recoverer)
+	r.Use(middleware.Compress(5, "application/json", "text/html", "text/css", "text/javascript", "application/javascript", "image/svg+xml"))
 	r.Use(middleware.Timeout(120 * time.Second))
 	r.Use(maxBodySize(5 << 20))
 	r.Use(cors.Handler(cors.Options{

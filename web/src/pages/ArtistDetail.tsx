@@ -368,7 +368,7 @@ export default function ArtistDetail() {
           <div className="flex items-center gap-4 min-w-0">
             <div className="w-16 h-16 md:w-20 md:h-20 rounded-2xl bg-zinc-800 overflow-hidden shrink-0 border border-white/[0.08]">
               {artist.image_url ? (
-                <img
+                <img loading="lazy" decoding="async"
                   src={artist.image_url}
                   alt={artist.name}
                   className="w-full h-full object-cover"
@@ -585,7 +585,7 @@ export default function ArtistDetail() {
                   className="w-full flex items-center gap-3 bg-zinc-950/70 hover:bg-zinc-800 border border-white/[0.05] rounded-xl p-2.5 text-left transition-colors disabled:opacity-50"
                 >
                   <div className="w-9 h-9 rounded-lg bg-zinc-800 overflow-hidden shrink-0">
-                    {r.image_url && <img src={r.image_url} alt="" className="w-full h-full object-cover" />}
+                    {r.image_url && <img loading="lazy" decoding="async" src={r.image_url} alt="" className="w-full h-full object-cover" />}
                   </div>
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-medium text-zinc-100 truncate">{r.name}</p>
@@ -836,7 +836,7 @@ export default function ArtistDetail() {
                   >
                     <div className="w-12 h-12 rounded-lg bg-zinc-800 overflow-hidden shrink-0 border border-white/[0.06]">
                       {album.cover_url ? (
-                        <img
+                        <img loading="lazy" decoding="async"
                           src={album.cover_url}
                           alt=""
                           className="w-full h-full object-cover"
@@ -1068,7 +1068,7 @@ function ManualLinkModal({
               >
                 <div className="w-10 h-10 rounded-lg bg-zinc-800 overflow-hidden shrink-0 border border-white/[0.06]">
                   {a.cover_url ? (
-                    <img src={a.cover_url} alt="" className="w-full h-full object-cover" />
+                    <img loading="lazy" decoding="async" src={a.cover_url} alt="" className="w-full h-full object-cover" />
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-zinc-600">
                       <IconDisc className="w-4 h-4" />
