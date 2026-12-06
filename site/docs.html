@@ -831,7 +831,8 @@
 
       <ol>
         <li><strong>Queuing</strong> &mdash; watched items are saved with status <code>wanted</code>. The scheduler checks for new wanted tracks every scan interval.</li>
-        <li><strong>Search</strong> &mdash; Crate searches slskd (Soulseek) for each wanted track, scoring all results through a unified <a href="#scoring">scoring system</a>.</li>
+        <li><strong>Arcod (primary)</strong> &mdash; Crate first looks for a lossless FLAC on Arcod. Matching is identifier-first, so it works across languages and scripts: the album's <strong>UPC</strong> locates the exact release and the track is picked by <strong>ISRC</strong> (or disc/track position confirmed by duration); otherwise the track's ISRC is searched directly; only then does relaxed title matching run. Identifiers are fetched from the metadata provider on first use and stored, so existing libraries need no migration.</li>
+        <li><strong>Search</strong> &mdash; if Arcod has no match (or is disabled), Crate searches slskd (Soulseek) for the track, scoring all results through a unified <a href="#scoring">scoring system</a>.</li>
         <li><strong>Selection</strong> &mdash; the highest-scoring result is selected. Blacklisted files, shadow-banned users, and files outside configured tiers (when fallback is disabled) are excluded.</li>
         <li><strong>Download</strong> &mdash; the file is downloaded via slskd. Track status changes to <code>downloading</code>. The downloader checks progress every 10 seconds.</li>
         <li><strong>Organize</strong> &mdash; completed downloads are moved into the library using the configurable <a href="#naming-template">naming template</a>.</li>

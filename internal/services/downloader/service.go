@@ -128,6 +128,9 @@ type Service struct {
 	jobsWg             sync.WaitGroup
 	syncMode           bool
 	arcodCooldownUntil time.Time
+
+	catalogResolver CatalogResolver
+	catalog         catalogState
 }
 
 func NewService(queries *db.Queries, slskdClient *slskd.Client, org Organizer, actLog *activity.Log) *Service {
@@ -754,7 +757,8 @@ func (s *Service) startSlskdSearch(ctx context.Context, d models.DownloadQueueIt
 }
 
 func (s *Service) tryArcodDownload(ctx context.Context, d models.DownloadQueueItem, track *models.Track) (arcodOutcome, error) {
-	slog.Info("downloader: checking arcod source", "artist", track.ArtistName, "title", track.Title, "album", track.AlbumTitle, "track_id", track.ID)
+	isrc, upc := s.resolveCatalogIDs(ctx, track)
+	slog.Info("downloader: checking arcod source", "artist", track.ArtistName, "title", track.Title, "album", track.AlbumTitle, "isrc", isrc, "upc", upc, "track_id", track.ID)
 	arcodTrack, err := s.arcod.FindBestTrackMatch(ctx, arcod.MatchQuery{
 		Artist:      track.ArtistName,
 		Title:       track.Title,
@@ -762,6 +766,8 @@ func (s *Service) tryArcodDownload(ctx context.Context, d models.DownloadQueueIt
 		DurationMs:  track.DurationMs,
 		TrackNumber: track.TrackNumber,
 		DiscNumber:  track.DiscNumber,
+		ISRC:        isrc,
+		UPC:         upc,
 	})
 	if err != nil {
 		var rlErr *arcod.RateLimitError
@@ -1246,6 +1252,31 @@ func (s *Service) getArcodManualResults(ctx context.Context, trackID int64, sear
 		}
 	}
 
+	// Language-independent pick (UPC/ISRC, ADR-0008): surface the exact
+	// catalogue match at the top even when the text search missed it.
+	var catalogMatchID int64
+	if !isCustom {
+		if isrc, upc := s.resolveCatalogIDs(ctx, track); isrc != "" || upc != "" {
+			if best, err := s.arcod.FindBestTrackMatch(ctx, arcod.MatchQuery{
+				Artist: track.ArtistName, Title: track.Title, Album: track.AlbumTitle,
+				DurationMs: track.DurationMs, TrackNumber: track.TrackNumber, DiscNumber: track.DiscNumber,
+				ISRC: isrc, UPC: upc,
+			}); err == nil && best != nil {
+				catalogMatchID = best.ID
+				present := false
+				for _, it := range items {
+					if it.ID == best.ID {
+						present = true
+						break
+					}
+				}
+				if !present {
+					items = append([]arcod.TrackItem{*best}, items...)
+				}
+			}
+		}
+	}
+
 	targetSec := track.DurationMs / 1000
 	var results []ManualSearchResult
 	for _, item := range items {
@@ -1275,7 +1306,9 @@ func (s *Service) getArcodManualResults(ctx context.Context, trackID int64, sear
 		} else if sampleRate >= 48000 {
 			score = 122
 		}
-		if matching.TitlesMatch(track.Title, item.Title) {
+		if catalogMatchID != 0 && item.ID == catalogMatchID {
+			score += 60
+		} else if matching.TitlesMatch(track.Title, item.Title) {
 			score += 30
 		} else if track.AlbumTitle != "" && item.Album != "" && matching.TitlesMatch(track.AlbumTitle, item.Album) &&
 			track.TrackNumber > 0 && item.TrackNumber == track.TrackNumber {

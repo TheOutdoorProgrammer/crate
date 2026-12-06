@@ -367,13 +367,14 @@ func (s *server) GetAlbum(ctx context.Context, req *pb.EntityRequest) (*pb.Album
 					Length    int         `json:"length"`
 					Relations []mbWorkRel `json:"relations"`
 					Recording struct {
+						ISRCs     []string    `json:"isrcs"`
 						Relations []mbWorkRel `json:"relations"`
 					} `json:"recording"`
 				} `json:"tracks"`
 			} `json:"media"`
 		}
 
-		if err := s.get(ctx, "/release/"+ordered[i].ID+"?inc=recordings+recording-level-rels+work-rels+labels+genres+tags&fmt=json", &relResp); err != nil {
+		if err := s.get(ctx, "/release/"+ordered[i].ID+"?inc=recordings+isrcs+recording-level-rels+work-rels+labels+genres+tags&fmt=json", &relResp); err != nil {
 			continue
 		}
 
@@ -409,6 +410,12 @@ func (s *server) GetAlbum(ctx context.Context, req *pb.EntityRequest) (*pb.Album
 					if len(parts) == 1 {
 						trackMeta["language"] = strings.TrimSpace(parts[0])
 					}
+				}
+				if len(t.Recording.ISRCs) > 0 && strings.TrimSpace(t.Recording.ISRCs[0]) != "" {
+					if trackMeta == nil {
+						trackMeta = map[string]string{}
+					}
+					trackMeta["isrc"] = strings.ToUpper(strings.TrimSpace(t.Recording.ISRCs[0]))
 				}
 
 				candidateTracks = append(candidateTracks, &pb.TrackInfo{

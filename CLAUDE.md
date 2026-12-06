@@ -70,7 +70,7 @@ For external providers: `CRATE_PROVIDERS=spotify:external:192.168.1.10:50053`
 3. Watched items saved to SQLite with provider + provider_id
 4. Scheduler (configurable interval, default 6h) checks each watched artist's provider for new releases
 5. Downloader processes queue:
-   - Primary: checks `arcod.xyz` for high-quality lossless FLAC (up to 24-bit 192kHz). If found, downloads stream directly via CDN, organizes, tags, and completes.
+   - Primary: checks `arcod.xyz` for high-quality lossless FLAC (up to 24-bit 192kHz). Matching is identifier-first — album UPC → exact release tracklist (ISRC, then disc/track position + duration), then ISRC search, then relaxed text matching (see "Arcod Catalogue-ID Matching"). If found, downloads stream directly via CDN, organizes, tags, and completes.
    - Secondary / Fallback: if not found or on error, falls back to slskd (Soulseek) search → pick best file → download → organize → tag (non-destructive) → notify (Navidrome / Music Assistant rescan)
 6. Track status: `wanted` → `downloading` → `owned`
 
@@ -84,6 +84,28 @@ For external providers: `CRATE_PROVIDERS=spotify:external:192.168.1.10:50053`
 - **Blacklist is per-file-per-user**: a user can be blacklisted for one file but not others. Shadow bans are per-user (all files blocked during cooldown).
 - **API management**: `GET/DELETE /api/blacklist/{id}`, `GET/DELETE /api/cooldowns/{id}` for viewing and removing entries. Also exposed in the Settings UI under "Blocked Sources".
 - **Track rejection**: the shared logic lives in `internal/services/reject` (`Reject(id)` / `RejectTrack(track)`) — deletes the file (via `library.DeleteFile`), blacklists the source if `downloaded_from` and `downloaded_filename` are both known, resets track to wanted, and re-enqueues for download. Callers trigger the rescan afterward. Three triggers: `POST /api/tracks/{id}/reject` (by Crate track ID), `POST /api/tracks/reject` with `{"artist":"...","title":"..."}` (by name), and the **Music Assistant reject-playlist watcher** (see Music Assistant Integration). Tracks downloaded before v1.11.0 won't have `downloaded_filename` — reject still works but skips the blacklist step.
+
+## Arcod Catalogue-ID Matching
+
+Cross-script releases (provider says "Kenshi Yonezu – Uma to Shika", Qobuz says "米津玄師 – 馬と鹿") can't be matched by text. `arcod.FindBestTrackMatch` (`internal/services/arcod/catalog.go`) therefore runs a ladder — see [ADR-0008](docs/adr/0008-catalog-id-matching.md):
+
+1. **UPC** → Arcod album (search by barcode; 12/13-digit forms compare equal) → `/api/get-album` tracklist (cached 30 min) → pick by ISRC, else disc+track position confirmed by duration (±5 s / 3 %). Titles ignored.
+2. **ISRC** search → prefer requested release (UPC, album title), duration, quality.
+3. Existing text matcher (`findByMetadata` / `pickBestMatch`).
+
+Rate-limit errors from 1–2 propagate (downloader defers); other errors fall through to 3.
+
+- **Storage**: nullable `albums.upc` / `tracks.isrc` (migration `016_catalog_ids.sql`). Never set at creation; the downloader's `resolveCatalogIDs` (`internal/services/downloader/catalog.go`) fetches the album from its provider via the `CatalogResolver` (`provider.Manager.GetAlbum`, cache-backed) on first use, persists the UPC + all track ISRCs of the album, and throttles re-lookups per album (6 h). `RelinkAlbum`/`RelinkTrack` clear them.
+- **Providers** put `upc` in album metadata and `isrc` in track metadata: MusicBrainz (`inc=isrcs`), Deezer (album tracks), Spotify (album `external_ids` + best-effort `/tracks?ids=` batch).
+- Manual search prepends the identifier match (score +60) to the Arcod results.
+
+## Performance Notes
+
+- **Provider health is cached** (`provider.Manager`): `IsHealthy`/`ListProviders` never do a gRPC call on the request path — stale-while-revalidate (15 s TTL) plus `RunHealthMonitor` refreshing every 15 s. Never reintroduce a synchronous health check in a handler.
+- **DB pool**: file DBs use 4 connections (WAL readers don't queue behind downloader writes), `busy_timeout(10000)`, `synchronous(normal)`, `_txlock=immediate`. `:memory:` stays on 1 connection (each connection would be a separate DB).
+- **Pre-migration backup**: `db.Open` writes `crate.db.bak-v<N>-<timestamp>` via `VACUUM INTO` whenever migrations are pending on an existing DB.
+- `/api/status` uses `GetStatusSummary` (COUNT aggregates); the artist page uses `ListTracksByArtist` (one query, not one per album).
+- Frontend: routes are lazy-loaded (`App.tsx`, Suspense in `Layout.tsx`), vendor chunk split in `vite.config.ts`, `<img loading="lazy">`, adaptive polling. `/assets/*` are served `immutable`; responses are gzip-compressed (chi `Compress`).
 
 ## Manual Search (async)
 
@@ -221,7 +243,7 @@ Protocol (verified against MA 2.9.x + `music-assistant-models`): connect → ser
 
 ## Database
 
-SQLite with WAL mode, single connection. Migrations via goose (embedded SQL files). Foreign keys with `ON DELETE CASCADE`. Entities use `provider` + `provider_id` columns (composite index) instead of provider-specific ID columns.
+SQLite with WAL mode, a small connection pool (4; 1 for `:memory:`) with busy_timeout, and an automatic `VACUUM INTO` backup before pending migrations. Migrations via goose (embedded SQL files). Foreign keys with `ON DELETE CASCADE`. Entities use `provider` + `provider_id` columns (composite index) instead of provider-specific ID columns.
 
 ## Build & deploy
 
@@ -285,6 +307,7 @@ Design decisions with non-obvious trade-offs are documented as ADRs in `docs/adr
 | [0004](docs/adr/0004-non-destructive-tagging.md) | Tagger | Tagger preserves foreign tags; the `crate:` comment tag was dropped |
 | [0005](docs/adr/0005-recording-id-signal.md) | Importer | MusicBrainz recording id stored as a separate signal (not resolved to release-track) |
 | [0006](docs/adr/0006-music-assistant-integration.md) | Integrations | Music Assistant added alongside Navidrome; mark-bad-from-app via an event-driven reject playlist |
+| [0008](docs/adr/0008-catalog-id-matching.md) | Downloader | Match Arcod by catalogue identifiers (UPC → exact release, then ISRC) before titles, so cross-script releases match; identifiers stored lazily in nullable columns |
 | [0007](docs/adr/0007-reconcile-local-import.md) | Importer | Promote a local import via a user-anchored artist link that cascades a conservative, local-scoped fuzzy reconcile to albums/tracks; manual album/track link (trigger: local children remain) for the residue |
 
 When making a decision that involves a meaningful trade-off (especially "we tried X but chose Y because Z"), add a new ADR.

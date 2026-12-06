@@ -68,6 +68,7 @@ func main() {
 	dl.SetDownloadsDir(cfg.DownloadsDir)
 	arcodClient := arcod.NewClient(queries, cfg.DownloadsDir)
 	dl.SetArcod(arcodClient)
+	dl.SetCatalogResolver(providerMgr)
 	dl.AddNotifier(navidrome.NewClient(queries))
 	server := api.NewServer(queries, providerMgr, providerCache, dl, actLog, frontendFS, cfg.LibraryPath, Version)
 

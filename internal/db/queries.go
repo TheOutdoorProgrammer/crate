@@ -211,13 +211,13 @@ func (q *Queries) RelinkArtist(id int64, provider, providerID string) error {
 }
 
 func (q *Queries) RelinkAlbum(id int64, provider, providerID string) error {
-	_, err := q.db.Exec(`UPDATE albums SET provider = ?, provider_id = ?, updated_at = ? WHERE id = ?`,
+	_, err := q.db.Exec(`UPDATE albums SET provider = ?, provider_id = ?, upc = NULL, updated_at = ? WHERE id = ?`,
 		provider, providerID, now(), id)
 	return err
 }
 
 func (q *Queries) RelinkTrack(id int64, provider, providerID string) error {
-	_, err := q.db.Exec(`UPDATE tracks SET provider = ?, provider_id = ?, updated_at = ? WHERE id = ?`,
+	_, err := q.db.Exec(`UPDATE tracks SET provider = ?, provider_id = ?, isrc = NULL, updated_at = ? WHERE id = ?`,
 		provider, providerID, now(), id)
 	return err
 }

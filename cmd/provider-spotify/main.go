@@ -457,8 +457,17 @@ func (s *server) GetAlbum(ctx context.Context, req *pb.EntityRequest) (*pb.Album
 	}
 
 	year := releasedate.ParseYear(albumResp.ReleaseDate)
+	trackIDs := make([]string, 0, len(allTracks))
+	for _, t := range allTracks {
+		trackIDs = append(trackIDs, t.ID)
+	}
+	isrcs := s.fetchISRCs(ctx, trackIDs)
 	var tracks []*pb.TrackInfo
 	for _, t := range allTracks {
+		var trackMeta map[string]string
+		if isrc := isrcs[t.ID]; isrc != "" {
+			trackMeta = map[string]string{"isrc": isrc}
+		}
 		tracks = append(tracks, &pb.TrackInfo{
 			Id:          t.ID,
 			Title:       t.Name,
@@ -466,6 +475,7 @@ func (s *server) GetAlbum(ctx context.Context, req *pb.EntityRequest) (*pb.Album
 			DiscNumber:  int32(t.DiscNumber),
 			DurationMs:  int32(t.DurationMs),
 			Rank:        int32(t.TrackNumber),
+			Metadata:    trackMeta,
 		})
 	}
 
@@ -513,6 +523,37 @@ func (s *server) GetAlbum(ctx context.Context, req *pb.EntityRequest) (*pb.Album
 		Tracks:     tracks,
 		Metadata:   meta,
 	}, nil
+}
+
+// fetchISRCs looks up ISRCs for album tracks via the full-track endpoint
+// (simplified album tracks don't carry external_ids). Best-effort: any failure
+// just leaves ISRCs empty — downstream matching falls back to UPC/title.
+func (s *server) fetchISRCs(ctx context.Context, ids []string) map[string]string {
+	out := make(map[string]string, len(ids))
+	for start := 0; start < len(ids); start += 50 {
+		end := start + 50
+		if end > len(ids) {
+			end = len(ids)
+		}
+		var resp struct {
+			Tracks []*struct {
+				ID          string `json:"id"`
+				ExternalIDs struct {
+					ISRC string `json:"isrc"`
+				} `json:"external_ids"`
+			} `json:"tracks"`
+		}
+		if err := s.get(ctx, "/tracks?ids="+strings.Join(ids[start:end], ","), &resp); err != nil {
+			slog.Debug("spotify: isrc lookup failed", "error", err)
+			return out
+		}
+		for _, t := range resp.Tracks {
+			if t != nil && t.ExternalIDs.ISRC != "" {
+				out[t.ID] = strings.ToUpper(strings.TrimSpace(t.ExternalIDs.ISRC))
+			}
+		}
+	}
+	return out
 }
 
 func (s *server) SearchArtistTracks(ctx context.Context, req *pb.ArtistTrackSearchRequest) (*pb.ArtistTrackSearchResponse, error) {

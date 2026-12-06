@@ -71,6 +71,7 @@ Open `http://localhost:6969`.
 - **Search** -- find artists, browse their full discography with metadata
 - **Watch** -- save artists, albums, or individual tracks to your library
 - **Download** -- searches Arcod for direct lossless FLAC streaming/downloads first, with seamless fallback to slskd (Soulseek) scored using a unified scoring system
+- **Cross-language matching** -- Arcod tracks are matched by catalogue identifiers first (album UPC → exact release, then track ISRC), so a release whose provider metadata is in English/romanized form still matches its native-script (Japanese, Korean, Tamil, …) listing. Falls back to relaxed title matching when no identifier is available.
 - **Smart scoring** -- tier-based quality scoring from your configured priority list, artist name matching bonus, free upload slot bonus, and queue-length-aware scoring using inverse decay. Quality always dominates; availability tips close calls.
 - **Retry with backoff** -- failed downloads retry with backoff (5m → 15m → 30m → 1h, gives up after ~2h). Failed sources are blacklisted per-user per-file so they're never retried.
 - **Shadow banning** -- users who go offline mid-transfer or whose queued downloads stall are temporarily blocked (configurable duration, default 60min). Different from permanent file blacklists -- shadow bans expire automatically.
@@ -93,6 +94,7 @@ Open `http://localhost:6969`.
 - **Duplicate guard** -- prevents duplicate artists, albums, and download queue entries
 - **Settings UI** -- configure providers, slskd connection, Navidrome, Music Assistant, quality tiers, quality fallback, shadow ban duration, naming template (with live preview), library path, scan interval, and more from the browser
 - **Mobile-first** -- responsive layout with bottom nav on mobile, sidebar on desktop
+- **Fast & safe upgrades** -- cached provider health checks, concurrent database reads, lazy-loaded pages, and an automatic `crate.db.bak-v<N>-<timestamp>` backup before any database migration runs
 
 ## Lidarr API Compatibility
 
@@ -226,3 +228,4 @@ Design decisions with meaningful trade-offs are documented as ADRs in [`docs/adr
 | [0004](docs/adr/0004-non-destructive-tagging.md) | Tagger preserves foreign tags; the `crate:` comment tag was dropped |
 | [0005](docs/adr/0005-recording-id-signal.md) | MusicBrainz recording id stored as a separate signal, not resolved to release-track |
 | [0006](docs/adr/0006-music-assistant-integration.md) | Music Assistant added alongside Navidrome; mark-bad-from-app via an event-driven reject playlist |
+| [0008](docs/adr/0008-catalog-id-matching.md) | Arcod matched by catalogue identifiers (UPC → exact release, then ISRC) before titles, so cross-script releases match |

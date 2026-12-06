@@ -61,6 +61,18 @@ type TrackItem struct {
 	Artist              string  `json:"artist"`
 	AlbumArtist         string  `json:"album_artist,omitempty"`
 	Album               string  `json:"album"`
+	ISRC                string  `json:"isrc,omitempty"`
+	AlbumID             string  `json:"album_id,omitempty"`
+	AlbumUPC            string  `json:"album_upc,omitempty"`
+}
+
+// AlbumItem is an album returned by an arcod search (Qobuz catalogue).
+type AlbumItem struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Artist      string `json:"artist"`
+	UPC         string `json:"upc"`
+	TracksCount int    `json:"tracks_count"`
 }
 
 // MatchQuery describes the target track metadata for relaxed Arcod matching.
@@ -71,16 +83,38 @@ type MatchQuery struct {
 	DurationMs  int
 	TrackNumber int
 	DiscNumber  int
+	// ISRC / UPC are language-independent catalogue identifiers. When known
+	// they are tried before any title matching, so a track whose provider
+	// metadata is romanized/English still matches a native-script Arcod entry.
+	ISRC string
+	UPC  string
 }
 
 type SearchResponse struct {
 	Success bool `json:"success"`
 	Data    struct {
 		Tracks struct {
-			Total int         `json:"total"`
-			Items []rawTrack  `json:"items"`
+			Total int        `json:"total"`
+			Items []rawTrack `json:"items"`
 		} `json:"tracks"`
+		Albums struct {
+			Total int        `json:"total"`
+			Items []rawAlbum `json:"items"`
+		} `json:"albums"`
 	} `json:"data"`
+}
+
+type rawAlbum struct {
+	ID          any    `json:"id"`
+	Title       string `json:"title"`
+	UPC         string `json:"upc"`
+	TracksCount int    `json:"tracks_count"`
+	Artist      struct {
+		Name string `json:"name"`
+	} `json:"artist"`
+	Tracks struct {
+		Items []rawTrack `json:"items"`
+	} `json:"tracks"`
 }
 
 type rawTrack struct {
@@ -97,6 +131,7 @@ type rawTrack struct {
 	Hires               bool    `json:"hires"`
 	HiresStreamable     bool    `json:"hires_streamable"`
 	Streamable          bool    `json:"streamable"`
+	ISRC                string  `json:"isrc"`
 	Performer           struct {
 		Name string `json:"name"`
 		ID   any    `json:"id"`
@@ -104,6 +139,7 @@ type rawTrack struct {
 	Album struct {
 		ID     any    `json:"id"`
 		Title  string `json:"title"`
+		UPC    string `json:"upc"`
 		Artist struct {
 			Name string `json:"name"`
 		} `json:"artist"`
@@ -112,6 +148,7 @@ type rawTrack struct {
 
 type cachedSearch struct {
 	items     []TrackItem
+	albums    []AlbumItem
 	expiresAt time.Time
 }
 
@@ -154,6 +191,8 @@ type Client struct {
 	rateLimitedUntil time.Time
 	searchCache      map[string]cachedSearch
 	albumCache       map[string]cachedSearch
+	albumTracks      sync.Map // arcod album id -> cachedSearch (full tracklist)
+	upcAlbums        sync.Map // normalized UPC -> upcEntry (album id or negative)
 
 	accountsMu sync.RWMutex
 	accounts   []*Account
@@ -780,13 +819,42 @@ func (c *Client) signup(ctx context.Context, baseURL, email, password string) (s
 	return res.Token, nil
 }
 
-func (c *Client) doSearch(ctx context.Context, query string, token string) ([]TrackItem, error) {
-	baseURL := c.BaseURL()
-	searchURL := fmt.Sprintf("%s/api/get-music?q=%s", baseURL, url.QueryEscape(query))
+func (c *Client) doSearch(ctx context.Context, query string, token string) ([]TrackItem, []AlbumItem, error) {
+	searchURL := fmt.Sprintf("%s/api/get-music?q=%s", c.BaseURL(), url.QueryEscape(query))
+	var sr SearchResponse
+	if err := c.getJSON(ctx, searchURL, token, "search", &sr); err != nil {
+		return nil, nil, err
+	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
+	var items []TrackItem
+	for _, raw := range sr.Data.Tracks.Items {
+		if it, ok := convertRawTrack(raw, nil); ok {
+			items = append(items, it)
+		}
+	}
+	var albums []AlbumItem
+	for _, ra := range sr.Data.Albums.Items {
+		id := idString(ra.ID)
+		if id == "" {
+			continue
+		}
+		albums = append(albums, AlbumItem{
+			ID:          id,
+			Title:       ra.Title,
+			Artist:      ra.Artist.Name,
+			UPC:         ra.UPC,
+			TracksCount: ra.TracksCount,
+		})
+	}
+	return items, albums, nil
+}
+
+// getJSON performs an authenticated GET and decodes the JSON body, mapping
+// 429 to *RateLimitError so callers can rotate accounts.
+func (c *Client) getJSON(ctx context.Context, u, token, what string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -794,70 +862,103 @@ func (c *Client) doSearch(ctx context.Context, query string, token string) ([]Tr
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		b, _ := io.ReadAll(resp.Body)
 		retryAfter := parseRetryAfter(b, resp.Header.Get("Retry-After"))
-		return nil, &RateLimitError{
+		return &RateLimitError{
 			RetryAfter: retryAfter,
-			Message:    fmt.Sprintf("search failed (429): %s", strings.TrimSpace(string(b))),
+			Message:    fmt.Sprintf("%s failed (429): %s", what, strings.TrimSpace(string(b))),
 		}
 	}
-
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("search failed (%d): %s", resp.StatusCode, string(b))
+		return fmt.Errorf("%s failed (%d): %s", what, resp.StatusCode, string(b))
 	}
-
-	var sr SearchResponse
-	if err := json.NewDecoder(resp.Body).Decode(&sr); err != nil {
-		return nil, fmt.Errorf("decode search response: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode %s response: %w", what, err)
 	}
-
-	var items []TrackItem
-	for _, raw := range sr.Data.Tracks.Items {
-		id := parseID(raw.ID)
-		if id == 0 {
-			id = parseID(raw.QobuzID)
-		}
-		if id == 0 {
-			continue
-		}
-
-		artist := raw.Performer.Name
-		if artist == "" {
-			artist = raw.Album.Artist.Name
-		}
-
-		discNum := raw.MediaNumber
-		if discNum == 0 {
-			discNum = raw.DiscNumber
-		}
-
-		items = append(items, TrackItem{
-			ID:                  id,
-			Title:               raw.Title,
-			Version:             raw.Version,
-			Duration:            raw.Duration,
-			TrackNumber:         raw.TrackNumber,
-			DiscNumber:          discNum,
-			MaximumBitDepth:     raw.MaximumBitDepth,
-			MaximumSamplingRate: raw.MaximumSamplingRate,
-			Hires:               raw.Hires || raw.HiresStreamable,
-			Streamable:          raw.Streamable,
-			Artist:              artist,
-			AlbumArtist:         raw.Album.Artist.Name,
-			Album:               raw.Album.Title,
-		})
-	}
-
-	return items, nil
+	return nil
 }
 
-func (c *Client) indexSearchResults(cacheKey string, items []TrackItem) {
+// idString renders a JSON id (string or number) as a string.
+func idString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		return strconv.FormatInt(int64(t), 10)
+	case json.Number:
+		return t.String()
+	}
+	return ""
+}
+
+// convertRawTrack maps an arcod/Qobuz track into a TrackItem. parent supplies
+// album context for tracks that come from an album tracklist (which omit the
+// per-track album object).
+func convertRawTrack(raw rawTrack, parent *rawAlbum) (TrackItem, bool) {
+	id := parseID(raw.ID)
+	if id == 0 {
+		id = parseID(raw.QobuzID)
+	}
+	if id == 0 {
+		return TrackItem{}, false
+	}
+
+	albumTitle := raw.Album.Title
+	albumArtist := raw.Album.Artist.Name
+	albumUPC := raw.Album.UPC
+	albumID := idString(raw.Album.ID)
+	if parent != nil {
+		if albumTitle == "" {
+			albumTitle = parent.Title
+		}
+		if albumArtist == "" {
+			albumArtist = parent.Artist.Name
+		}
+		if albumUPC == "" {
+			albumUPC = parent.UPC
+		}
+		if albumID == "" {
+			albumID = idString(parent.ID)
+		}
+	}
+
+	artist := raw.Performer.Name
+	if artist == "" {
+		artist = albumArtist
+	}
+
+	discNum := raw.MediaNumber
+	if discNum == 0 {
+		discNum = raw.DiscNumber
+	}
+
+	return TrackItem{
+		ID:                  id,
+		Title:               raw.Title,
+		Version:             raw.Version,
+		Duration:            raw.Duration,
+		TrackNumber:         raw.TrackNumber,
+		DiscNumber:          discNum,
+		MaximumBitDepth:     raw.MaximumBitDepth,
+		MaximumSamplingRate: raw.MaximumSamplingRate,
+		Hires:               raw.Hires || raw.HiresStreamable,
+		Streamable:          raw.Streamable,
+		Artist:              artist,
+		AlbumArtist:         albumArtist,
+		Album:               albumTitle,
+		ISRC:                normalizeISRC(raw.ISRC),
+		AlbumID:             albumID,
+		AlbumUPC:            albumUPC,
+	}, true
+}
+
+func (c *Client) indexSearchResults(cacheKey string, items []TrackItem, albums []AlbumItem) {
 	c.rateMu.Lock()
 	defer c.rateMu.Unlock()
 
@@ -877,6 +978,7 @@ func (c *Client) indexSearchResults(cacheKey string, items []TrackItem) {
 	}
 	c.searchCache[cacheKey] = cachedSearch{
 		items:     append([]TrackItem(nil), items...),
+		albums:    append([]AlbumItem(nil), albums...),
 		expiresAt: time.Now().Add(defaultSearchCacheTTL),
 	}
 
@@ -908,17 +1010,50 @@ func (c *Client) indexSearchResults(cacheKey string, items []TrackItem) {
 // Search queries the arcod music API, rotating across the account pool on 429 rate limits,
 // and indexing results for album-level caching.
 func (c *Client) Search(ctx context.Context, query string) ([]TrackItem, error) {
+	items, _, err := c.searchFull(ctx, query)
+	return items, err
+}
+
+// SearchAlbums returns the album hits of an arcod search (shares the search cache).
+func (c *Client) SearchAlbums(ctx context.Context, query string) ([]AlbumItem, error) {
+	_, albums, err := c.searchFull(ctx, query)
+	return albums, err
+}
+
+func (c *Client) searchFull(ctx context.Context, query string) ([]TrackItem, []AlbumItem, error) {
 	cacheKey := strings.ToLower(strings.TrimSpace(query))
 
 	c.rateMu.Lock()
 	if entry, ok := c.searchCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
 		items := append([]TrackItem(nil), entry.items...)
+		albums := append([]AlbumItem(nil), entry.albums...)
 		c.rateMu.Unlock()
-		return items, nil
+		return items, albums, nil
 	}
+	c.rateMu.Unlock()
+
+	var items []TrackItem
+	var albums []AlbumItem
+	err := c.withSearchAccount(ctx, func(token string) error {
+		var err error
+		items, albums, err = c.doSearch(ctx, query, token)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	c.indexSearchResults(cacheKey, items, albums)
+	return items, albums, nil
+}
+
+// withSearchAccount runs a rate-limited catalogue call (search / album
+// lookup) against the account pool: it honours the global cooldown and the
+// per-account limiters, and rotates to the next account on 429.
+func (c *Client) withSearchAccount(ctx context.Context, call func(token string) error) error {
+	c.rateMu.Lock()
 	if remaining := time.Until(c.rateLimitedUntil); remaining > 0 {
 		c.rateMu.Unlock()
-		return nil, &RateLimitError{
+		return &RateLimitError{
 			RetryAfter: remaining,
 			Message:    fmt.Sprintf("arcod search rate limit cooldown active (%s remaining)", remaining.Round(time.Second)),
 		}
@@ -945,7 +1080,7 @@ func (c *Client) Search(ctx context.Context, query string) ([]TrackItem, error) 
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 
 		acc, err := c.getNextAvailableAccount(ctx)
@@ -956,7 +1091,7 @@ func (c *Client) Search(ctx context.Context, query string) ([]TrackItem, error) 
 		if err != nil {
 			var rlErr *RateLimitError
 			if errors.As(err, &rlErr) {
-				return nil, err
+				return err
 			}
 			// If account auto-provision isn't possible (e.g. test mock), try unauthenticated
 		} else if acc != nil {
@@ -975,22 +1110,21 @@ func (c *Client) Search(ctx context.Context, query string) ([]TrackItem, error) 
 
 			if acc.Limiter != nil {
 				if wErr := acc.Limiter.Wait(ctx); wErr != nil {
-					return nil, wErr
+					return wErr
 				}
 			} else if c.searchLimiter != nil {
 				if wErr := c.searchLimiter.Wait(ctx); wErr != nil {
-					return nil, wErr
+					return wErr
 				}
 			}
 		}
 
-		items, err := c.doSearch(ctx, query, token)
+		err = call(token)
 		if err == nil {
 			if accountID != "" {
 				c.markAccountSuccess(accountID)
 			}
-			c.indexSearchResults(cacheKey, items)
-			return items, nil
+			return nil
 		}
 
 		var rlErr *RateLimitError
@@ -1008,13 +1142,13 @@ func (c *Client) Search(ctx context.Context, query string) ([]TrackItem, error) 
 			continue
 		}
 
-		return nil, err
+		return err
 	}
 
 	if lastErr != nil {
-		return nil, lastErr
+		return lastErr
 	}
-	return nil, errors.New("arcod search failed: all accounts exhausted")
+	return errors.New("arcod search failed: all accounts exhausted")
 }
 
 func parseRetryAfter(body []byte, headerVal string) time.Duration {
@@ -1081,12 +1215,12 @@ func (c *Client) FindBestTrack(ctx context.Context, artistName, trackTitle strin
 	})
 }
 
-// FindBestTrackMatch searches arcod using relaxed metadata matching (preferring
+// findByMetadata searches arcod using relaxed metadata matching (preferring
 // studio versions, matching album/duration, and selecting the highest FLAC
 // bit-depth and sample-rate available).
 // It leverages an in-memory album cache and proactive album-level queries to satisfy
 // subsequent tracks in the same album with zero additional HTTP search calls.
-func (c *Client) FindBestTrackMatch(ctx context.Context, q MatchQuery) (*TrackItem, error) {
+func (c *Client) findByMetadata(ctx context.Context, q MatchQuery) (*TrackItem, error) {
 	// 1. Check album cache first if album is known
 	if strings.TrimSpace(q.Album) != "" {
 		albumKey := normalizeAlbumKey(q.Artist, q.Album)

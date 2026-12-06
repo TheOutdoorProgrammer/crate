@@ -245,6 +245,7 @@ func (s *server) GetAlbum(ctx context.Context, req *pb.EntityRequest) (*pb.Album
 		TrackPosition int    `json:"track_position"`
 		DiskNumber    int    `json:"disk_number"`
 		Duration      int    `json:"duration"`
+		ISRC          string `json:"isrc"`
 	}
 	var allTracks []deezerTrack
 	for index := 0; ; {
@@ -269,6 +270,10 @@ func (s *server) GetAlbum(ctx context.Context, req *pb.EntityRequest) (*pb.Album
 	year := releasedate.ParseYear(albumResp.ReleaseDate)
 	var tracks []*pb.TrackInfo
 	for _, t := range allTracks {
+		var trackMeta map[string]string
+		if isrc := strings.ToUpper(strings.TrimSpace(t.ISRC)); isrc != "" {
+			trackMeta = map[string]string{"isrc": isrc}
+		}
 		tracks = append(tracks, &pb.TrackInfo{
 			Id:          strconv.FormatInt(t.ID, 10),
 			Title:       t.Title,
@@ -276,6 +281,7 @@ func (s *server) GetAlbum(ctx context.Context, req *pb.EntityRequest) (*pb.Album
 			DiscNumber:  int32(t.DiskNumber),
 			DurationMs:  int32(t.Duration * 1000),
 			Rank:        int32(t.TrackPosition),
+			Metadata:    trackMeta,
 		})
 	}
 
